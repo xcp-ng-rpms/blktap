@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Emmanuel Varagnat <emmanuel.varagnat@vates.tech>
+Date: Tue, 24 Nov 2026 12:46:35 +0100
+Subject: [PATCH] tapback: pass the indirect segments option to the slaves
+
+The master tapback re-executes itself for each domain with a reduced
+command line (-d -x <domid> [-v] [-b] [-q]). The -i option was not
+forwarded, so the slave, which is the process that writes the VBD
+back-end keys, always used the default of 32 indirect segments:
+tapback -i 0 had no effect on the front-ends.
+
+Forward -i <segments> like -b and -q.
+
+Signed-off-by: Emmanuel Varagnat <emmanuel.varagnat@vates.tech>
+---
+ tapback/backend.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/tapback/backend.c b/tapback/backend.c
+index 119a3030a..8735b8879 100644
+--- a/tapback/backend.c
++++ b/tapback/backend.c
+@@ -1265,8 +1265,8 @@ tapback_backend_handle_backend_watch(backend_t *backend,
+                  * FIXME Shall we watch the child process?
+                  */
+             } else { /* child */
+-                /* name -d -x <domid> [-v] [-b] [-q] NULL */
+-                char *args[8];
++                /* name -d -x <domid> [-v] [-b] [-q] -i <segments> NULL */
++                char *args[10];
+                 int i = 0;
+ 
+                 args[i++] = (char*)tapback_name;
+@@ -1284,6 +1284,13 @@ tapback_backend_handle_backend_watch(backend_t *backend,
+ 		    args[i++] = "-b";
+ 		if (!backend->multiqueue)
+ 		    args[i++] = "-q";
++                args[i++] = "-i";
++                err = asprintf(&args[i++], "%u", backend->indirect_segments);
++                if (err == -1) {
++                    err = -errno;
++                    WARN(NULL, "failed to asprintf: %s\n", strerror(-err));
++                    abort();
++                }
+                 args[i] = NULL;
+                 /*
+                  * TODO we're hard-coding the name of the binary, better let
