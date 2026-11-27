@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:31:59 +0200
+Subject: [PATCH] CA-428978: tapback: use tap_ctl_list_minor() to find the
+ tapdisk of a minor
+
+Imported from the XenServer 9 source package blktap-4.0.10-1.xs9.src.rpm (XS-v4.0.10).
+---
+ tapback/backend.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tapback/backend.c b/tapback/backend.c
+index 08549a76..13261448 100644
+--- a/tapback/backend.c
++++ b/tapback/backend.c
+@@ -139,7 +139,7 @@ find_tapdisk(const int minor, tap_list_t *tap)
+     tap_list_t *_tap;
+     int err;
+ 
+-    err = tap_ctl_list(&list);
++    err = tap_ctl_list_minor(minor, &list);
+     if (err) {
+         WARN(NULL, "error listing tapdisks: %s\n", strerror(-err));
+         goto out;

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:33:40 +0200
+Subject: [PATCH] CA-431565: libaio-backend: release the aio context when
+ eventfd() fails
+
+The caller falls back to the poll variant, which overwrites aio_ctx:
+destroy the context first, otherwise its handle is lost and it can never
+be destroyed.
+
+Imported from the XenServer 9 source package blktap-4.0.14-1.xs9.src.rpm (XS-v4.0.14).
+---
+ drivers/libaio-backend.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/libaio-backend.c b/drivers/libaio-backend.c
+index 604faa2a..db22e0fe 100644
+--- a/drivers/libaio-backend.c
++++ b/drivers/libaio-backend.c
+@@ -305,8 +305,16 @@ __lio_setup_aio_eventfd(libaio_queue *queue, int qlen)
+ 	}
+ 
+ 	lio->event_fd = eventfd(0, 0);
+-	if (lio->event_fd < 0)
+-		return  -errno;
++	if (lio->event_fd < 0) {
++		err = -errno;
++		/*
++		 * The caller falls back to the poll variant, which overwrites
++		 * aio_ctx. Release the context now or its handle is lost and
++		 * it can never be destroyed.
++		 */
++		libaio_backend_lio_destroy_aio(queue);
++		return err;
++	}
+ 
+ 	lio->flags |= LIO_FLAG_EVENTFD;
+ 

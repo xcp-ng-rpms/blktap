@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:31:59 +0200
+Subject: [PATCH] CA-429314: nbd: split the request type field into flags and
+ type
+
+Per the NBD protocol, the 32-bit field following the request magic is
+made of 16-bit command flags followed by a 16-bit command type. Treating
+it as a single 32-bit type made any request carrying a command flag
+(e.g. qemu always sets NBD_CMD_FLAG_REQ_ONE on NBD_CMD_BLOCK_STATUS)
+look like an unsupported operation, and the server dropped the client.
+
+Fix both the NBD server and the block-nbd client, and define the
+command flags.
+
+Imported from the XenServer 9 source package blktap-4.0.10-1.xs9.src.rpm (XS-v4.0.10).
+---
+ drivers/block-nbd.c         | 13 +++++++------
+ drivers/tapdisk-nbdserver.c |  6 ++++--
+ drivers/tapdisk-nbdserver.h | 13 ++++++++++++-
+ 3 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/block-nbd.c b/drivers/block-nbd.c
+index 0441feb9..46dbdda3 100644
+--- a/drivers/block-nbd.c
++++ b/drivers/block-nbd.c
+@@ -217,7 +217,7 @@ __cancel_req(int i, struct td_nbd_request *pos, int e)
+ 	memcpy(handle, pos->nreq.handle, 8);
+ 	handle[8] = 0;
+ 	INFO("Entry %d: handle='%s' type=%d, len=%d: %s",
+-	     i, handle, ntohl(pos->nreq.type), ntohl(pos->nreq.len), strerror(e));
++	     i, handle, ntohs(pos->nreq.type), ntohl(pos->nreq.len), strerror(e));
+ 
+ 	if (pos->timeout_event >= 0) {
+ 		tapdisk_server_unregister_event(pos->timeout_event);
+@@ -328,12 +328,12 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
+ 		if (tdnbd_write_some(prv->socket, &pos->header) > 0)
+ 			return;
+ 
+-		if (ntohl(pos->nreq.type) == TAPDISK_NBD_CMD_WRITE) {
++		if (ntohs(pos->nreq.type) == TAPDISK_NBD_CMD_WRITE) {
+ 			if (tdnbd_write_some(prv->socket, &pos->body) > 0)
+ 				return;
+ 		}
+ 
+-		if (ntohl(pos->nreq.type) == TAPDISK_NBD_CMD_DISC) {
++		if (ntohs(pos->nreq.type) == TAPDISK_NBD_CMD_DISC) {
+ 			INFO("sent close request");
+ 			/*
+ 			 * We don't expect a response from a DISC, so move the
+@@ -409,7 +409,8 @@ tdnbd_queue_request(struct tdnbd_data *prv, int type, uint64_t offset,
+ 	req->timeout_event = -1;
+ 
+ 	req->nreq.magic = htonl(NBD_REQUEST_MAGIC);
+-	req->nreq.type = htonl(type);
++	req->nreq.flags = 0;
++	req->nreq.type = htons(type);
+ 	req->nreq.from = htonll(offset);
+ 	req->nreq.len = htonl(length);
+ 	req->header.buffer = (char *)&req->nreq;
+@@ -479,7 +480,7 @@ tdnbd_reader_cb(event_id_t eb, char mode, void *data)
+ 		}
+ 	}
+ 
+-	switch(ntohl(prv->curr_reply_req->nreq.type)) {
++	switch(ntohs(prv->curr_reply_req->nreq.type)) {
+ 	case TAPDISK_NBD_CMD_READ:
+ 		rc = tdnbd_read_some(prv->socket,
+ 				&prv->curr_reply_req->body);
+@@ -502,7 +503,7 @@ tdnbd_reader_cb(event_id_t eb, char mode, void *data)
+ 		break;
+ 	default:
+ 		ERROR("Unhandled request response: %d",
+-				ntohl(prv->curr_reply_req->nreq.type));
++				ntohs(prv->curr_reply_req->nreq.type));
+ 		do_disable = 1;
+ 		return;
+ 	} 
+diff --git a/drivers/tapdisk-nbdserver.c b/drivers/tapdisk-nbdserver.c
+index e6a183e9..1ac28358 100644
+--- a/drivers/tapdisk-nbdserver.c
++++ b/drivers/tapdisk-nbdserver.c
+@@ -1325,7 +1325,8 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
+ 	}
+ 
+ 	request.from = ntohll(request.from);
+-	request.type = ntohl(request.type);
++	request.flags = ntohs(request.flags);
++	request.type = ntohs(request.type);
+ 	len = ntohl(request.len);
+ 	if (((len & 0x1ff) != 0) || ((request.from & 0x1ff) != 0)) {
+ 		ERR("Non sector-aligned request (%"PRIu64", %d)",
+@@ -1398,7 +1399,8 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
+ 	}
+ 		break;
+ 	default:
+-		ERR("Unsupported operation: 0x%x", request.type);
++		ERR("Unsupported operation: type 0x%x flags 0x%x",
++		    request.type, request.flags);
+ 		goto fail;
+ 	}
+ 
+diff --git a/drivers/tapdisk-nbdserver.h b/drivers/tapdisk-nbdserver.h
+index f9071d17..3bb1c435 100644
+--- a/drivers/tapdisk-nbdserver.h
++++ b/drivers/tapdisk-nbdserver.h
+@@ -56,6 +56,16 @@ enum {
+ 	TAPDISK_NBD_CMD_BLOCK_STATUS
+ };
+ 
++/*
++ * NBD command flags. These are carried in the flags field of struct
++ * nbd_request, alongside the command itself in the type field.
++ */
++#define NBD_CMD_FLAG_FUA       (1 << 0)
++#define NBD_CMD_FLAG_NO_HOLE   (1 << 1)
++#define NBD_CMD_FLAG_DF        (1 << 2)
++#define NBD_CMD_FLAG_REQ_ONE   (1 << 3)
++#define NBD_CMD_FLAG_FAST_ZERO (1 << 4)
++
+ typedef enum nbd_protocol_style {
+ 	TAPDISK_NBD_PROTOCOL_OLD = 0,
+ 	TAPDISK_NBD_PROTOCOL_NEW
+@@ -63,7 +73,8 @@ typedef enum nbd_protocol_style {
+ 
+ struct nbd_request {
+ 	uint32_t magic;
+-	uint32_t type;	
++	uint16_t flags;
++	uint16_t type;
+ 	char handle[8];
+ 	uint64_t from;
+ 	uint32_t len;

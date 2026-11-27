@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:31:59 +0200
+Subject: [PATCH] CA-429314: nbdserver: fix NBD_CMD_BLOCK_STATUS replies
+
+- honour NBD_CMD_FLAG_REQ_ONE by returning only the first extent;
+- on failure, or when there are no extents, send a structured error
+  reply instead of a malformed block status reply with zero extents,
+  which strict clients treat as a protocol error;
+- reject NBD_CMD_BLOCK_STATUS when structured replies have not been
+  negotiated instead of just logging it.
+
+td_nbdserver_req is moved to the header to be reachable from the unit
+tests, and a regression test checks that a block status request with
+REQ_ONE is queued.
+
+Imported from the XenServer 9 source package blktap-4.0.10-1.xs9.src.rpm (XS-v4.0.10).
+
+[Conflict: struct td_nbdserver_req, moved to the header by this commit,
+has the buf/buf_size fields from "tapdisk: nbdserver: reuse the data
+buffer of the requests" on this branch. Kept them in the header copy;
+the buffer helpers stay in tapdisk-nbdserver.c.]
+---
+ drivers/tapdisk-nbdserver.c                 | 87 +++++++++++++++++----
+ drivers/tapdisk-nbdserver.h                 | 15 +++-
+ mockatests/drivers/Makefile.am              |  1 +
+ mockatests/drivers/test-suites.h            |  4 +-
+ mockatests/drivers/test-tapdisk-nbdserver.c | 63 +++++++++++++++
+ mockatests/drivers/vbd-wrappers.c           | 16 ++++
+ 6 files changed, 167 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/tapdisk-nbdserver.c b/drivers/tapdisk-nbdserver.c
+index 1ac28358..8ccca96d 100644
+--- a/drivers/tapdisk-nbdserver.c
++++ b/drivers/tapdisk-nbdserver.c
+@@ -90,15 +90,6 @@ uint16_t gflags = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES);
+ 		BUG();						\
+ 	}
+ 
+-struct td_nbdserver_req {
+-	td_vbd_request_t        vreq;
+-	char                    id[16];
+-	struct td_iovec         iov;
+-	/* data buffer kept between two uses of this request */
+-	void                   *buf;
+-	size_t                  buf_size;
+-};
+-
+ /*
+  * Reuses the buffer of the request instead of allocating and freeing one forevery
+  * request: it made glibc grow and trim its heap (brk), each time a hypercall in a
+@@ -228,7 +219,8 @@ convert_extents_to_block_descriptors (struct tapdisk_extents *extents)
+ }
+ 
+ static int
+-send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *extents)
++send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *extents,
++				    bool req_one)
+ {
+ 	struct nbd_structured_reply reply;
+ 	struct nbd_block_descriptor *blocks;
+@@ -236,12 +228,19 @@ send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *ex
+ 	uint32_t context_id;
+ 	int ret = 0;
+ 
++	/*
++	 * When the client set NBD_CMD_FLAG_REQ_ONE it only wants the first
++	 * extent; the remaining descriptors must not be sent.
++	 */
++	if (req_one && nr_blocks > 1)
++		nr_blocks = 1;
++
+ 	blocks = convert_extents_to_block_descriptors (extents);
+ 	if(blocks == NULL) {
+ 		ERR("Could not allocate blocks for extents");
+ 		ret = -1;
+ 		goto done;
+-	}	
++	}
+ 
+ 	reply.magic = htobe32 (NBD_STRUCTURED_REPLY_MAGIC);
+ 	memcpy(&reply.handle, id, sizeof(reply.handle));
+@@ -271,11 +270,49 @@ send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *ex
+ 			ERR("Could not send extent block");
+ 			ret = -errno;
+ 			goto done;
+-		}	
++		}
+ 	}
+ done:
+ 	free(blocks);
+-	return ret;   
++	return ret;
++}
++
++/*
++ * Send a structured error reply. Used when a block status request could not be
++ * satisfied, so that we never emit a (malformed) block status reply with zero
++ * extents, which strict clients treat as a protocol error and disconnect on.
++ */
++static int
++send_structured_reply_error (int fd, char *id, uint32_t error)
++{
++	struct nbd_structured_reply reply;
++	struct {
++		uint32_t error;
++		uint16_t msg_len;
++	} __attribute__((packed)) payload;
++	int rc;
++
++	reply.magic = htobe32 (NBD_STRUCTURED_REPLY_MAGIC);
++	memcpy (&reply.handle, id, sizeof(reply.handle));
++	reply.flags = htobe16 (NBD_REPLY_FLAG_DONE);
++	reply.type = htobe16 (NBD_REPLY_TYPE_ERROR);
++	reply.length = htobe32 (sizeof(payload));
++
++	rc = send_fully_or_fail (fd, &reply, sizeof(reply));
++	if (rc < 0) {
++		ERR("Could not send structured error reply header");
++		return -1;
++	}
++
++	payload.error = htobe32 (error);
++	payload.msg_len = htobe16 (0);
++	rc = send_fully_or_fail (fd, &payload, sizeof(payload));
++	if (rc < 0) {
++		ERR("Could not send structured error reply payload");
++		return -1;
++	}
++
++	return 0;
+ }
+ 
+ td_nbdserver_req_t *
+@@ -943,7 +980,17 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
+ 	td_nbdserver_client_t *client = token;
+ 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
+ 	tapdisk_extents_t* extents = (tapdisk_extents_t *)(vreq->data);
+-	send_structured_reply_block_status (client->client_fd, req->id, extents);
++
++	if (err || extents->count == 0) {
++		ERR("Block status request failed (err %d, %zu extents)",
++		    err, extents->count);
++		send_structured_reply_error (client->client_fd, req->id,
++					     err ? (uint32_t)(err < 0 ? -err : err)
++						 : EINVAL);
++	} else {
++		send_structured_reply_block_status (client->client_fd, req->id,
++						    extents, req->req_one);
++	}
+ 	free_extents(extents);
+ 	tapdisk_nbd_server_free_vreq(client, vreq, true);
+ }
+@@ -1374,8 +1421,13 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
+ 		return;
+ 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
+ 	{
+-		if (!client->structured_reply)
+-			ERR("NBD_CMD_BLOCK_STATUS: when not in structured reply");
++		td_nbdserver_req_t *bs_req;
++
++		if (!client->structured_reply) {
++			ERR("NBD_CMD_BLOCK_STATUS received when not in "
++			    "structured reply mode");
++			goto fail;
++		}
+ 
+ 		if (len > 2 * MEGABYTES) {
+ 			/* limit request to 2MB */
+@@ -1396,6 +1448,9 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
+ 		vreq->data = extents;
+ 		vreq->cb = __tapdisk_nbdserver_block_status_cb;
+ 		vreq->op = TD_OP_BLOCK_STATUS;
++
++		bs_req = container_of(vreq, td_nbdserver_req_t, vreq);
++		bs_req->req_one = (request.flags & NBD_CMD_FLAG_REQ_ONE) != 0;
+ 	}
+ 		break;
+ 	default:
+diff --git a/drivers/tapdisk-nbdserver.h b/drivers/tapdisk-nbdserver.h
+index 3bb1c435..91f9c282 100644
+--- a/drivers/tapdisk-nbdserver.h
++++ b/drivers/tapdisk-nbdserver.h
+@@ -82,8 +82,19 @@ struct nbd_request {
+ 
+ struct nbd_reply {
+ 	uint32_t magic;
+-	uint32_t error;		
+-	char handle[8];		
++	uint32_t error;
++	char handle[8];
++};
++
++struct td_nbdserver_req {
++	td_vbd_request_t        vreq;
++	char                    id[16];
++	struct td_iovec         iov;
++	/* data buffer kept between two uses of this request */
++	void                   *buf;
++	size_t                  buf_size;
++	/* NBD_CMD_FLAG_REQ_ONE was set: client wants a single extent */
++	bool                    req_one;
+ };
+ 
+ 
+diff --git a/mockatests/drivers/Makefile.am b/mockatests/drivers/Makefile.am
+index 2dab8c76..f9d27db1 100644
+--- a/mockatests/drivers/Makefile.am
++++ b/mockatests/drivers/Makefile.am
+@@ -15,6 +15,7 @@ test_drivers_LDFLAGS = -lcmocka
+ test_drivers_LDFLAGS += -Wl,--wrap=tapdisk_image_check_request
+ test_drivers_LDFLAGS += -Wl,--wrap=td_queue_block_status
+ test_drivers_LDFLAGS += -Wl,--wrap=send
++test_drivers_LDFLAGS += -Wl,--wrap=recv
+ test_drivers_LDFLAGS += -Wl,--wrap=tapdisk_server_register_event
+ test_drivers_LDFLAGS += -Wl,--wrap=gettimeofday
+ 
+diff --git a/mockatests/drivers/test-suites.h b/mockatests/drivers/test-suites.h
+index aea86276..aefda28b 100644
+--- a/mockatests/drivers/test-suites.h
++++ b/mockatests/drivers/test-suites.h
+@@ -59,8 +59,10 @@ static const struct CMUnitTest tapdisk_vbd_tests[] = {
+ 
+ void test_nbdserver_new_protocol_handshake(void **state);
+ void test_nbdserver_new_protocol_handshake_send_fails(void **state);
++void test_nbdserver_block_status_req_one_is_queued(void **state);
+ static const struct CMUnitTest tapdisk_nbdserver_tests[] = {
+-	cmocka_unit_test(test_nbdserver_new_protocol_handshake)
++	cmocka_unit_test(test_nbdserver_new_protocol_handshake),
++	cmocka_unit_test(test_nbdserver_block_status_req_one_is_queued)
+ };
+ 
+ void test_scheduler_set_max_timeout(void **state);
+diff --git a/mockatests/drivers/test-tapdisk-nbdserver.c b/mockatests/drivers/test-tapdisk-nbdserver.c
+index 0326cdec..04f5f837 100644
+--- a/mockatests/drivers/test-tapdisk-nbdserver.c
++++ b/mockatests/drivers/test-tapdisk-nbdserver.c
+@@ -34,9 +34,12 @@
+ #include <cmocka.h>
+ #include <cmocka-compat.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <arpa/inet.h>
+ 
+ #include "test-suites.h"
+ #include "tapdisk.h"
++#include "tapdisk-vbd.h"
+ #include "tapdisk-nbdserver.h"
+ #include "tapdisk-protocol-new.h"
+ 
+@@ -68,3 +71,63 @@ test_nbdserver_new_protocol_handshake(void **state)
+ 	int err = tapdisk_nbdserver_new_protocol_handshake(&client, new_fd);
+ 	assert_int_equal(err, 0);
+ }
++
++/*
++ * Regression test for the block-status disconnect: a NBD_CMD_BLOCK_STATUS
++ * request that carries a command flag (qemu always sets NBD_CMD_FLAG_REQ_ONE)
++ * must still be recognised and queued, not dropped into the "unsupported
++ * operation" path which closes the client connection.
++ */
++void
++test_nbdserver_block_status_req_one_is_queued(void **state)
++{
++	td_nbdserver_t server;
++	td_vbd_t vbd;
++	td_nbdserver_client_t client;
++	td_nbdserver_req_t reqs[2];
++	td_nbdserver_req_t *reqs_free[2];
++	struct nbd_request request;
++
++	bzero(&server, sizeof(server));
++	bzero(&vbd, sizeof(vbd));
++	bzero(&client, sizeof(client));
++	bzero(reqs, sizeof(reqs));
++
++	INIT_LIST_HEAD(&vbd.new_requests);
++	server.vbd = &vbd;
++
++	client.server = &server;
++	client.client_fd = 42;
++	client.structured_reply = true;
++	client.n_reqs = 2;
++	client.reqs = reqs;
++	client.n_reqs_free = 2;
++	reqs_free[0] = &reqs[0];
++	reqs_free[1] = &reqs[1];
++	client.reqs_free = reqs_free;
++
++	/* A block status request with the command flags set, as qemu sends. */
++	bzero(&request, sizeof(request));
++	request.magic = htonl(NBD_REQUEST_MAGIC);
++	request.flags = htons(NBD_CMD_FLAG_REQ_ONE);
++	request.type  = htons(TAPDISK_NBD_CMD_BLOCK_STATUS);
++	request.from  = 0;
++	request.len   = htonl(512);
++
++	/* recv_fully_or_fail() pulls the whole request in a single recv(). */
++	will_return(__wrap_recv, &request);
++
++	tapdisk_nbdserver_clientcb(0, 0, &client);
++
++	/* The request was queued rather than the connection being torn down. */
++	assert_int_equal(vbd.received, 1);
++	assert_false(list_empty(&vbd.new_requests));
++
++	/* alloc_request() hands out reqs_free[1]; REQ_ONE was recorded on it. */
++	assert_true(reqs[1].req_one);
++	assert_int_equal(reqs[1].vreq.op, TD_OP_BLOCK_STATUS);
++
++	/* Free what create_request_vreq() allocated. */
++	free(reqs[1].iov.base);
++	free(reqs[1].vreq.data);
++}
+diff --git a/mockatests/drivers/vbd-wrappers.c b/mockatests/drivers/vbd-wrappers.c
+index 5781385f..1c8650ea 100644
+--- a/mockatests/drivers/vbd-wrappers.c
++++ b/mockatests/drivers/vbd-wrappers.c
+@@ -32,6 +32,9 @@
+ #include <stddef.h>
+ #include <setjmp.h>
+ #include <cmocka.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/socket.h>
+ 
+ #include <cmocka-compat.h>
+ 
+@@ -60,6 +63,19 @@ __wrap_send(int fd, void* buf, size_t size, int flags)
+ 	return (int)mock();
+ }
+ 
++/*
++ * Copies a caller-supplied buffer (passed via will_return) into buf and
++ * reports it as fully received, so a single call satisfies
++ * recv_fully_or_fail().
++ */
++ssize_t
++__wrap_recv(int sockfd, void *buf, size_t len, int flags)
++{
++	void *src = (void *)mock();
++	memcpy(buf, src, len);
++	return len;
++}
++
+ event_id_t
+ __wrap_tapdisk_server_register_event(char mode, int fd,
+                               struct timeval timeout, event_cb_t cb, void *data)

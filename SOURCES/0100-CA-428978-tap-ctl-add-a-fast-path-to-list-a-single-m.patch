@@ -1,0 +1,547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:31:59 +0200
+Subject: [PATCH] CA-428978: tap-ctl: add a fast path to list a single minor
+
+Add tap_ctl_list_minor(), which finds the tapdisk serving a minor from
+the flock it holds on the minor's marker file (looked up in /proc/locks)
+instead of enumerating and contacting every running tapdisk. On any
+unexpected condition it falls back to the full tap_ctl_list() scan, so
+the result is always the same as the slow path.
+
+Use it for "tap-ctl list -m <minor>". Also make the stat() mock copy
+the provided struct stat back to the caller.
+
+Imported from the XenServer 9 source package blktap-4.0.10-1.xs9.src.rpm (XS-v4.0.10).
+
+[Conflict: mockatests/control/control-wrappers.c: this branch's stat()
+mock uses check_expected_ptr(), kept it with the new copy-back. The new
+test-tap-ctl-list-minor.c converted to the typed cmocka-compat macros
+(expect_ptr_value for fclose).]
+---
+ control/tap-ctl-list.c                       | 146 ++++++++++++
+ control/tap-ctl.c                            |   2 +
+ include/tap-ctl.h                            |   1 +
+ mockatests/control/Makefile.am               |   2 +-
+ mockatests/control/control-wrappers.c        |   9 +-
+ mockatests/control/test-control.c            |   5 +-
+ mockatests/control/test-suites.h             |  13 ++
+ mockatests/control/test-tap-ctl-list-minor.c | 231 +++++++++++++++++++
+ 8 files changed, 403 insertions(+), 6 deletions(-)
+ create mode 100644 mockatests/control/test-tap-ctl-list-minor.c
+
+diff --git a/control/tap-ctl-list.c b/control/tap-ctl-list.c
+index 7f455b6c..6e484579 100644
+--- a/control/tap-ctl-list.c
++++ b/control/tap-ctl-list.c
+@@ -38,11 +38,15 @@
+ #include <unistd.h>
+ #include <string.h>
+ #include <glob.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ 
+ #include "tap-ctl.h"
+ #include "blktap.h"
+ #include "list.h"
+ 
++#define PROC_LOCKS "/proc/locks"
++
+ static tap_list_t*
+ _tap_list_alloc(void)
+ {
+@@ -409,6 +413,148 @@ tap_ctl_list_pid(pid_t pid, struct list_head *list)
+ 	return 0;
+ }
+ 
++/**
++ * Finds the pid of the process holding a BSD (flock) lock on the file
++ * identified by (dev, ino), by scanning /proc/locks a line at a time. tapdisk
++ * holds such a lock on a minor's marker file for exactly as long as it serves
++ * that minor, so this maps a minor to its owning tapdisk without contacting any
++ * tapdisk.
++ *
++ * Note: flock() locks are only visible via /proc/locks (fcntl(F_GETLK) cannot
++ * see them, as they are a separate lock space).
++ *
++ * @returns the holder pid (> 0); 0 if a matching lock exists but its holder is
++ * not visible in this pid namespace; -1 if no matching lock is held or
++ * /proc/locks could not be read.
++ */
++static pid_t
++_tap_ctl_marker_holder(dev_t dev, ino_t ino)
++{
++	FILE *fp;
++	char line[256];
++	unsigned int target_major = major(dev);
++	unsigned int target_minor = minor(dev);
++	pid_t pid = -1;
++
++	fp = fopen(PROC_LOCKS, "r");
++	if (!fp)
++		return -1;
++
++	/*
++	 * Each line looks like:
++	 *   2: FLOCK  ADVISORY  WRITE 18210 00:45:230 0 EOF
++	 * i.e. "<id>: <type> <mode> <rw> <pid> <major>:<minor>:<inode> ...",
++	 * with major/minor in hex and inode in decimal. Blocked waiters are
++	 * printed as "<id>: -> <type> ..." and are skipped by the FLOCK check.
++	 * Lines are short and bounded, so a fixed line buffer is sufficient.
++	 */
++	while (fgets(line, sizeof(line), fp)) {
++		char *tok, *savetok, *pidtok, *devtok;
++		unsigned int maj, min;
++		unsigned long lino;
++
++		tok = strtok_r(line, " \t", &savetok);		/* "<id>:" */
++		if (!tok)
++			continue;
++
++		tok = strtok_r(NULL, " \t", &savetok);		/* type / "->" */
++		if (!tok || strcmp(tok, "FLOCK"))
++			continue;
++
++		strtok_r(NULL, " \t", &savetok);		/* ADVISORY/... */
++		strtok_r(NULL, " \t", &savetok);		/* READ/WRITE */
++		pidtok = strtok_r(NULL, " \t", &savetok);	/* pid */
++		devtok = strtok_r(NULL, " \t", &savetok);	/* maj:min:ino */
++		if (!pidtok || !devtok)
++			continue;
++
++		if (sscanf(devtok, "%x:%x:%lu", &maj, &min, &lino) != 3)
++			continue;
++
++		if (maj == target_major && min == target_minor &&
++		    lino == (unsigned long)ino) {
++			pid = (pid_t)atoi(pidtok);
++			break;
++		}
++	}
++
++	fclose(fp);
++
++	return pid;
++}
++
++/**
++ * Lists the single VBD attached to a given minor, without enumerating every
++ * tapdisk. The owning tapdisk is located directly from the flock it holds on
++ * the minor's marker file (see _tap_ctl_marker_holder), so the cost is one stat
++ * + one read of /proc/locks + one control-socket round-trip, independent of the
++ * number of running tapdisks.
++ *
++ * The result is identical to tap_ctl_list() filtered to \p minor. On any
++ * unexpected condition (marker present but holder unreachable, stale marker,
++ * /proc/locks unreadable) it falls back to the full tap_ctl_list() scan so the
++ * outcome is always the same as the slow path.
++ */
++int
++tap_ctl_list_minor(int minor, struct list_head *list)
++{
++	struct list_head vbds = LIST_HEAD_INIT(vbds);
++	tap_list_t *v, *next_v, *found = NULL;
++	struct stat st;
++	char *path = NULL;
++	pid_t pid;
++	int err;
++
++	INIT_LIST_HEAD(list);
++
++	err = asprintf(&path, "%s/tapdisk-%d", BLKTAP2_NP_RUN_DIR, minor);
++	if (err == -1)
++		return -errno;
++
++	err = stat(path, &st);
++	free(path);
++	if (err) {
++		if (errno == ENOENT)
++			return 0;	/* minor not allocated: empty list */
++		goto fallback;
++	}
++
++	pid = _tap_ctl_marker_holder(st.st_dev, st.st_ino);
++	if (pid < 0) {
++		/* Marker exists but nobody serves it: orphan minor. */
++		tap_list_t *tl = _tap_list_alloc();
++		if (!tl)
++			return -ENOMEM;
++		tl->minor = minor;
++		list_add_tail(&tl->entry, list);
++		return 0;
++	}
++	if (pid == 0)
++		goto fallback;		/* served, but holder not visible to us */
++
++	err = _tap_ctl_list_tapdisk(pid, &vbds);
++	if (err)
++		goto fallback;		/* holder went away / IPC error */
++
++	tap_list_for_each_entry_safe(v, next_v, &vbds) {
++		if (!found && v->minor == minor) {
++			list_move_tail(&v->entry, list);
++			found = v;
++		} else
++			_tap_list_free(v);
++	}
++
++	if (!found)
++		goto fallback;		/* stale marker: minor not served here */
++
++	return 0;
++
++fallback:
++	tap_ctl_list_free(&vbds);
++	tap_ctl_list_free(list);
++	return tap_ctl_list(list);
++}
++
+ int
+ tap_ctl_find_minor(const char *type, const char *path)
+ {
+diff --git a/control/tap-ctl.c b/control/tap-ctl.c
+index c8210e72..8af44a9c 100644
+--- a/control/tap-ctl.c
++++ b/control/tap-ctl.c
+@@ -163,6 +163,8 @@ tap_cli_list(int argc, char **argv, td_err *error)
+ 
+ 	if (pid != -1)
+ 		err = tap_ctl_list_pid(pid, &list);
++	else if (minor >= 0)
++		err = tap_ctl_list_minor(minor, &list);
+ 	else
+ 		err = tap_ctl_list(&list);
+ 	if (err)
+diff --git a/include/tap-ctl.h b/include/tap-ctl.h
+index b1d0d726..dd92d724 100644
+--- a/include/tap-ctl.h
++++ b/include/tap-ctl.h
+@@ -103,6 +103,7 @@ typedef struct {
+ 
+ int tap_ctl_list(struct list_head *list);
+ int tap_ctl_list_pid(pid_t pid, struct list_head *list);
++int tap_ctl_list_minor(int minor, struct list_head *list);
+ void tap_ctl_list_free(struct list_head *list);
+ 
+ int tap_ctl_find_minor(const char *type, const char *path);
+diff --git a/mockatests/control/Makefile.am b/mockatests/control/Makefile.am
+index 71d399d5..55db5d6c 100644
+--- a/mockatests/control/Makefile.am
++++ b/mockatests/control/Makefile.am
+@@ -10,7 +10,7 @@ TESTS = test-control
+ 
+ test_control_LDADD = $(top_srcdir)/control/libblktapctl.la ../wrappers/libwrappers.la
+ 
+-test_control_SOURCES = test-control.c test-tap-ctl-free.c test-tap-ctl-allocate.c test-tap-ctl-close.c test-tap-ctl-list.c control-wrappers.c util.c
++test_control_SOURCES = test-control.c test-tap-ctl-free.c test-tap-ctl-allocate.c test-tap-ctl-close.c test-tap-ctl-list.c test-tap-ctl-list-minor.c control-wrappers.c util.c
+ test_control_LDFLAGS = -lcmocka
+ test_control_LDFLAGS += -static-libtool-libs
+ # Would be good to use the cmocka malloc wraps but looks like maybe strdup doesn't call malloc
+diff --git a/mockatests/control/control-wrappers.c b/mockatests/control/control-wrappers.c
+index 35f37234..d751d44b 100644
+--- a/mockatests/control/control-wrappers.c
++++ b/mockatests/control/control-wrappers.c
+@@ -347,16 +347,17 @@ __wrap_globfree(glob_t *pglob)
+ int
+ __wrap_stat(const char *pathname, struct stat *statbuf)
+ {
++	struct stat *src;
++
+ 	check_expected_ptr(pathname);
+ 	int result = mock();
+-	printf("__wrap_stat result = %d\n", result);
+ 	if (result == -1) {
+-		printf("__wrap_stat, in error path\n");
+-
+ 		errno = mock();
+ 		return result;
+ 	}
+-	statbuf = mock_ptr_type(struct stat *);
++	src = mock_ptr_type(struct stat *);
++	if (src)
++		memcpy(statbuf, src, sizeof(*statbuf));
+ 	return result;
+ }
+ 
+diff --git a/mockatests/control/test-control.c b/mockatests/control/test-control.c
+index 6ff3e117..71f304c4 100644
+--- a/mockatests/control/test-control.c
++++ b/mockatests/control/test-control.c
+@@ -64,7 +64,10 @@ int main(void)
+ 			tap_ctl_free_tests, testSetup, testTeardown) +
+ 		cmocka_run_group_tests_name(
+ 			"List tests",
+-			tap_ctl_list_tests, testSetup, testTeardown);
++			tap_ctl_list_tests, testSetup, testTeardown) +
++		cmocka_run_group_tests_name(
++			"List minor tests",
++			tap_ctl_list_minor_tests, testSetup, testTeardown);
+ 
+ 	/* Need to flag that the tests are done so that the fclose mock goes quiescent */
+ 	disable_mocks();
+diff --git a/mockatests/control/test-suites.h b/mockatests/control/test-suites.h
+index 381cee85..1089cc3e 100644
+--- a/mockatests/control/test-suites.h
++++ b/mockatests/control/test-suites.h
+@@ -68,6 +68,12 @@ void test_tap_ctl_list_success_one_td_no_minor_no_path(void **state);
+ void test_tap_ctl_list_success_one_td_one_minor_no_path(void **state);
+ void test_tap_ctl_list_success(void **state);
+ 
++/* tap-ctl list -m (single minor) tests */
++void test_tap_ctl_list_minor_served(void **state);
++void test_tap_ctl_list_minor_orphan(void **state);
++void test_tap_ctl_list_minor_absent(void **state);
++void test_tap_ctl_list_minor_fallback(void **state);
++
+ static const struct CMUnitTest tap_ctl_allocate_tests[] = {
+ 	cmocka_unit_test(test_tap_ctl_allocate_prep_dir_no_access),
+ 	cmocka_unit_test(test_tap_ctl_allocate_prep_runtime_dir_no_access),
+@@ -101,4 +107,11 @@ static const struct CMUnitTest tap_ctl_list_tests[] = {
+ 	cmocka_unit_test(test_tap_ctl_list_success)
+ };
+ 
++static const struct CMUnitTest tap_ctl_list_minor_tests[] = {
++	cmocka_unit_test(test_tap_ctl_list_minor_served),
++	cmocka_unit_test(test_tap_ctl_list_minor_orphan),
++	cmocka_unit_test(test_tap_ctl_list_minor_absent),
++	cmocka_unit_test(test_tap_ctl_list_minor_fallback)
++};
++
+ #endif /* __TEST_SUITES_H__ */
+diff --git a/mockatests/control/test-tap-ctl-list-minor.c b/mockatests/control/test-tap-ctl-list-minor.c
+new file mode 100644
+index 00000000..6d86e0e5
+--- /dev/null
++++ b/mockatests/control/test-tap-ctl-list-minor.c
+@@ -0,0 +1,231 @@
++/*
++ * Copyright (c) 2026, Cloud Software Group, Inc.
++ *
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  1. Redistributions of source code must retain the above copyright
++ *     notice, this list of conditions and the following disclaimer.
++ *  2. Redistributions in binary form must reproduce the above copyright
++ *     notice, this list of conditions and the following disclaimer in the
++ *     documentation and/or other materials provided with the distribution.
++ *  3. Neither the name of the copyright holder nor the names of its
++ *     contributors may be used to endorse or promote products derived from
++ *     this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
++ * OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include <stddef.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <setjmp.h>
++#include <cmocka.h>
++#include <cmocka-compat.h>
++#include <errno.h>
++
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++
++#include <wrappers.h>
++#include "control-wrappers.h"
++#include "util.h"
++#include "test-suites.h"
++
++#include "tap-ctl.h"
++#include "blktap.h"
++
++/*
++ * tap_ctl_list_minor() locates the tapdisk serving a minor from the flock it
++ * holds on the minor's marker file, discovered via /proc/locks. These tests
++ * drive the marker stat, the /proc/locks read and (on the fast path) a single
++ * control-socket round-trip.
++ *
++ * The marker's device is fabricated as makedev(0, 0x45), so /proc/locks entries
++ * use "00:45" as the major:minor (hex) field.
++ */
++
++#define TEST_MINOR	5
++#define TEST_MARKER	"/run/blktap-control/tapdisk/tapdisk-5"
++#define TEST_INO	230
++
++/* Sets up the marker stat() to succeed with our fabricated dev/inode. */
++static void
++expect_marker_stat(struct stat *st)
++{
++	memset(st, 0, sizeof(*st));
++	st->st_dev = makedev(0, 0x45);
++	st->st_ino = TEST_INO;
++
++	expect_string(__wrap_stat, pathname, TEST_MARKER);
++	will_return(__wrap_stat, 0);
++	will_return(__wrap_stat, st);
++}
++
++/*
++ * Points the code's fopen("/proc/locks") at an in-memory buffer holding the
++ * supplied text, so the real fgets()-based parser runs against it. The buffer
++ * (text) must outlive the call under test.
++ */
++static void
++expect_proc_locks(const char *text)
++{
++	FILE *f = fmemopen((void *)text, strlen(text), "r");
++
++	will_return(__wrap_fopen, f);
++	expect_ptr_value(__wrap_fclose, fp, f);
++}
++
++/*
++ * Fast path: the marker is held, /proc/locks names the owning tapdisk, and a
++ * single LIST round-trip to that tapdisk returns the minor. A leading POSIX
++ * lock and a FLOCK on a different inode must both be ignored.
++ */
++void test_tap_ctl_list_minor_served(void **state)
++{
++	int err;
++	tap_list_t *entry;
++	struct list_head list = LIST_HEAD_INIT(list);
++	struct stat st;
++	int ipc_socket = 7;
++	char *expected_sock_name = "/run/blktap-control/ctl1236";
++	tapdisk_message_t write_message;
++	tapdisk_message_t *read_message;
++	struct mock_ipc_params *list_ipc_params;
++	char *vdi_path = "vhd:/dev/VG/some-vhd";
++	char locks[] =
++		"1: POSIX  ADVISORY  WRITE 999 fd:01:111 0 EOF\n"
++		"2: FLOCK  ADVISORY  WRITE 4242 00:45:999 0 EOF\n"
++		"3: FLOCK  ADVISORY  WRITE 1236 00:45:230 0 EOF\n";
++
++	expect_marker_stat(&st);
++	expect_proc_locks(locks);
++
++	/* Single LIST round-trip to the owning tapdisk (pid 1236) */
++	memset(&write_message, 0, sizeof(write_message));
++	write_message.type = TAPDISK_MESSAGE_LIST;
++	write_message.cookie = -1;
++
++	read_message = test_malloc(sizeof(*read_message) * 2);
++	memset(read_message, 0, sizeof(*read_message) * 2);
++	read_message[0].type = TAPDISK_MESSAGE_LIST_RSP;
++	read_message[0].u.list.count = 1;
++	read_message[0].u.list.minor = TEST_MINOR;
++	read_message[0].u.list.state = 0;
++	strcpy(read_message[0].u.list.path, vdi_path);
++	read_message[1].type = TAPDISK_MESSAGE_LIST_RSP;
++	read_message[1].u.list.count = 0;
++	read_message[1].u.list.minor = -1;
++	read_message[1].u.list.state = -1;
++	read_message[1].u.list.path[0] = 0;
++
++	list_ipc_params = setup_ipc(
++		expected_sock_name, ipc_socket,
++		&write_message, read_message, 2);
++
++	test_free(read_message);
++
++	err = tap_ctl_list_minor(TEST_MINOR, &list);
++
++	assert_int_equal(0, err);
++	assert_true(list_is_singular(&list));
++
++	tap_list_for_each_entry(entry, &list) {
++		assert_int_equal(TEST_MINOR, entry->minor);
++		assert_int_equal(1236, entry->pid);
++		assert_string_equal("vhd", entry->type);
++		assert_string_equal("/dev/VG/some-vhd", entry->path);
++	}
++
++	tap_ctl_list_free(&list);
++	free_ipc_params(list_ipc_params);
++}
++
++/*
++ * The marker exists but no tapdisk holds an flock on it (allocated but
++ * unserved): an orphan entry is reported and no tapdisk is contacted.
++ */
++void test_tap_ctl_list_minor_orphan(void **state)
++{
++	int err;
++	tap_list_t *entry;
++	struct list_head list = LIST_HEAD_INIT(list);
++	struct stat st;
++	/* A FLOCK for a different inode must not match. */
++	char locks[] =
++		"1: POSIX  ADVISORY  WRITE 999 fd:01:111 0 EOF\n"
++		"2: FLOCK  ADVISORY  WRITE 4242 00:45:999 0 EOF\n";
++
++	expect_marker_stat(&st);
++	expect_proc_locks(locks);
++
++	err = tap_ctl_list_minor(TEST_MINOR, &list);
++
++	assert_int_equal(0, err);
++	assert_true(list_is_singular(&list));
++
++	tap_list_for_each_entry(entry, &list) {
++		assert_int_equal(TEST_MINOR, entry->minor);
++		assert_int_equal(-1, entry->pid);
++		assert_int_equal(-1, entry->state);
++	}
++
++	tap_ctl_list_free(&list);
++}
++
++/* The minor is not allocated: the marker stat fails with ENOENT, empty list. */
++void test_tap_ctl_list_minor_absent(void **state)
++{
++	int err;
++	struct list_head list = LIST_HEAD_INIT(list);
++
++	expect_string(__wrap_stat, pathname, TEST_MARKER);
++	will_return(__wrap_stat, -1);
++	will_return(__wrap_stat, ENOENT);
++
++	err = tap_ctl_list_minor(TEST_MINOR, &list);
++
++	assert_int_equal(0, err);
++	assert_true(list_empty(&list));
++}
++
++/*
++ * A matching flock exists but its holder is invisible in our pid namespace
++ * (pid 0). This falls back to the full tap_ctl_list() scan, which here finds
++ * nothing.
++ */
++void test_tap_ctl_list_minor_fallback(void **state)
++{
++	int err;
++	struct list_head list = LIST_HEAD_INIT(list);
++	struct stat st;
++	char locks[] = "3: FLOCK  ADVISORY  WRITE 0 00:45:230 0 EOF\n";
++
++	expect_marker_stat(&st);
++	expect_proc_locks(locks);
++
++	/* Fallback: full scan finds no minors and no tapdisks. */
++	expect_string(__wrap_glob, pattern, "/run/blktap-control/tapdisk/tapdisk*");
++	will_return(__wrap_glob, GLOB_NOMATCH);
++	expect_string(__wrap_glob, pattern, "/run/blktap-control/ctl*");
++	will_return(__wrap_glob, GLOB_NOMATCH);
++
++	err = tap_ctl_list_minor(TEST_MINOR, &list);
++
++	assert_int_equal(0, err);
++	assert_true(list_empty(&list));
++}

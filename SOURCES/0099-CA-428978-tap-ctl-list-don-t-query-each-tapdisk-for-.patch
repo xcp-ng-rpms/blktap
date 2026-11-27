@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:31:59 +0200
+Subject: [PATCH] CA-428978: tap-ctl: list: don't query each tapdisk for its
+ pid
+
+The pid is already encoded in the control socket name. Stop doing an
+extra connect + TAPDISK_MESSAGE_PID round-trip per tapdisk; liveness is
+established when _tap_ctl_list_tapdisk() connects, and a tapdisk that
+went away in between is dropped instead of reported with a stale pid.
+
+Imported from the XenServer 9 source package blktap-4.0.10-1.xs9.src.rpm (XS-v4.0.10).
+---
+ control/tap-ctl-list.c                 | 20 +++++++---
+ mockatests/control/test-tap-ctl-list.c | 54 --------------------------
+ 2 files changed, 15 insertions(+), 59 deletions(-)
+
+diff --git a/control/tap-ctl-list.c b/control/tap-ctl-list.c
+index 2dde2dfe..7f455b6c 100644
+--- a/control/tap-ctl-list.c
++++ b/control/tap-ctl-list.c
+@@ -217,10 +217,11 @@ _tap_ctl_find_tapdisks(struct list_head *list)
+ 		if (n != 1)
+ 			goto skip;
+ 
+-		tl->pid = tap_ctl_get_pid(tl->pid);
+-		if (tl->pid < 0)
+-			goto skip;
+-
++		/*
++		 * The pid is taken directly from the socket name; liveness is
++		 * established later when _tap_ctl_list_tapdisk() connects. This
++		 * avoids a redundant connect + PID round-trip per tapdisk.
++		 */
+ 		list_add_tail(&tl->entry, list);
+ 		n_taps++;
+ 		continue;
+@@ -341,7 +342,16 @@ tap_ctl_list(struct list_head *list)
+ 
+ 		err = _tap_ctl_list_tapdisk(t->pid, &vbds);
+ 
+-		if (err || list_empty(&vbds)) {
++		if (err) {
++			/*
++			 * The tapdisk went away between the glob and the
++			 * connect; drop it rather than reporting a stale pid.
++			 */
++			_tap_list_free(t);
++			continue;
++		}
++
++		if (list_empty(&vbds)) {
+ 			list_move_tail(&t->entry, list);
+ 			continue;
+ 		}
+diff --git a/mockatests/control/test-tap-ctl-list.c b/mockatests/control/test-tap-ctl-list.c
+index e6f096c9..ffb8adb7 100644
+--- a/mockatests/control/test-tap-ctl-list.c
++++ b/mockatests/control/test-tap-ctl-list.c
+@@ -102,12 +102,10 @@ void test_tap_ctl_list_success_one_td_no_minor_no_path(void **state)
+ 	tap_list_t *entry;
+ 	struct list_head list = LIST_HEAD_INIT(list);
+ 
+-	pid_t test_pid = 1236;
+ 	int ipc_socket = 7;
+ 	char *expected_sock_name = "/run/blktap-control/ctl1236";
+ 	tapdisk_message_t write_message;
+ 	tapdisk_message_t *read_message;
+-	struct mock_ipc_params *pid_ipc_params;
+ 	struct mock_ipc_params *list_ipc_params;
+ 	char *glob_path = "/run/blktap-control/ctl1236";
+ 	char *glob_data;
+@@ -124,21 +122,6 @@ void test_tap_ctl_list_success_one_td_no_minor_no_path(void **state)
+ 	will_return(__wrap_glob, 1);
+ 	will_return(__wrap_glob, pathv);
+ 
+-	/* IPC PID */
+-	memset(&write_message, 0, sizeof(write_message));
+-	write_message.type = TAPDISK_MESSAGE_PID;
+-
+-	read_message = test_malloc(sizeof(*read_message));
+-	memset(read_message, 0, sizeof(*read_message));
+-	read_message->type = TAPDISK_MESSAGE_PID_RSP;
+-	read_message->u.tapdisk_pid = test_pid;
+-
+-	pid_ipc_params = setup_ipc(
+-		expected_sock_name, ipc_socket,
+-		&write_message, read_message, 1);
+-
+-	test_free(read_message);
+-
+ 	/* IPC List */
+ 	memset(&write_message, 0, sizeof(write_message));
+ 	write_message.type = TAPDISK_MESSAGE_LIST;
+@@ -175,7 +158,6 @@ void test_tap_ctl_list_success_one_td_no_minor_no_path(void **state)
+ 
+ 	tap_ctl_list_free(&list);
+ 
+-	free_ipc_params(pid_ipc_params);
+ 	free_ipc_params(list_ipc_params);
+ }
+ 
+@@ -185,12 +167,10 @@ void test_tap_ctl_list_success_one_td_one_minor_no_path(void **state)
+ 	tap_list_t *entry;
+ 	struct list_head list = LIST_HEAD_INIT(list);
+ 
+-	pid_t test_pid = 1236;
+ 	int ipc_socket = 7;
+ 	char *expected_sock_name = "/run/blktap-control/ctl1236";
+ 	tapdisk_message_t write_message;
+ 	tapdisk_message_t *read_message;
+-	struct mock_ipc_params *pid_ipc_params;
+ 	struct mock_ipc_params *list_ipc_params;
+ 	char *sys_glob_path = "/run/nonpersistent/tapdisk/tapdisk-0";
+ 	char *sys_glob_data;
+@@ -216,21 +196,6 @@ void test_tap_ctl_list_success_one_td_one_minor_no_path(void **state)
+ 	will_return(__wrap_glob, 1);
+ 	will_return(__wrap_glob, pathv);
+ 
+-	/* IPC PID */
+-	memset(&write_message, 0, sizeof(write_message));
+-	write_message.type = TAPDISK_MESSAGE_PID;
+-
+-	read_message = test_malloc(sizeof(*read_message));
+-	memset(read_message, 0, sizeof(*read_message));
+-	read_message->type = TAPDISK_MESSAGE_PID_RSP;
+-	read_message->u.tapdisk_pid = test_pid;
+-
+-	pid_ipc_params = setup_ipc(
+-		expected_sock_name, ipc_socket,
+-		&write_message, read_message, 1);
+-
+-	test_free(read_message);
+-
+ 	/* IPC List */
+ 	memset(&write_message, 0, sizeof(write_message));
+ 	write_message.type = TAPDISK_MESSAGE_LIST;
+@@ -267,7 +232,6 @@ void test_tap_ctl_list_success_one_td_one_minor_no_path(void **state)
+ 
+ 	tap_ctl_list_free(&list);
+ 
+-	free_ipc_params(pid_ipc_params);
+ 	free_ipc_params(list_ipc_params);
+ }
+ 
+@@ -277,12 +241,10 @@ void test_tap_ctl_list_success(void **state)
+ 	tap_list_t *entry;
+ 	struct list_head list = LIST_HEAD_INIT(list);
+ 
+-	pid_t test_pid = 1236;
+ 	int ipc_socket = 7;
+ 	char *expected_sock_name = "/run/blktap-control/ctl1236";
+ 	tapdisk_message_t write_message;
+ 	tapdisk_message_t *read_message;
+-	struct mock_ipc_params *pid_ipc_params;
+ 	struct mock_ipc_params *list_ipc_params;
+ 	char *sys_glob_path = "/run/blktap-control/tapdisk/tapdisk-0";
+ 	char *sys_glob_data;
+@@ -311,21 +273,6 @@ void test_tap_ctl_list_success(void **state)
+ 	will_return(__wrap_glob, 1);
+ 	will_return(__wrap_glob, pathv);
+ 
+-	/* IPC PID */
+-	memset(&write_message, 0, sizeof(write_message));
+-	write_message.type = TAPDISK_MESSAGE_PID;
+-
+-	read_message = test_malloc(sizeof(*read_message));
+-	memset(read_message, 0, sizeof(*read_message));
+-	read_message->type = TAPDISK_MESSAGE_PID_RSP;
+-	read_message->u.tapdisk_pid = test_pid;
+-
+-	pid_ipc_params = setup_ipc(
+-		expected_sock_name, ipc_socket,
+-		&write_message, read_message, 1);
+-
+-	test_free(read_message);
+-
+ 	/* IPC List */
+ 	memset(&write_message, 0, sizeof(write_message));
+ 	write_message.type = TAPDISK_MESSAGE_LIST;
+@@ -366,6 +313,5 @@ void test_tap_ctl_list_success(void **state)
+ 
+ 	tap_ctl_list_free(&list);
+ 
+-	free_ipc_params(pid_ipc_params);
+ 	free_ipc_params(list_ipc_params);
+ }

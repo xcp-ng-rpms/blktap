@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:30:33 +0200
+Subject: [PATCH] CA-395093: ensure physical-device-path is read if xenstore
+ event missed
+
+On reconnect, also check physical-device-path so that a tapdisk whose
+xenstore watch event was missed still gets set up.
+
+Imported from the XenServer 9 source package blktap-4.0.9-1.xs9.src.rpm (XS-v4.0.9).
+---
+ tapback/backend.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/tapback/backend.c b/tapback/backend.c
+index fb963c2f..08549a76 100644
+--- a/tapback/backend.c
++++ b/tapback/backend.c
+@@ -777,6 +777,18 @@ reconnect(vbd_t *device) {
+         }
+     }
+ 
++    err = physical_device_path_changed(device);
++    if (err) {
++        if (err == -ENOENT) {
++            DBG(device, "no physical device path yet\n");
++            err = 0;
++        } else {
++            WARN(device, "failed to retrieve physical device path: "
++                    "%s\n", strerror(-err));
++            goto out;
++        }
++    }
++
+     err = hotplug_status_changed(device);
+     if (err) {
+         if (err == -ENOENT) {

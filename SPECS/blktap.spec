@@ -28,11 +28,11 @@ Patch11: xsa521.patch
 BuildRoot: %{_tmppath}/%{name}-%{release}-buildroot
 Obsoletes: xen-blktap < 4
 BuildRequires: e2fsprogs-devel, libaio-devel, systemd, autoconf, automake, libtool, libuuid-devel
-BuildRequires: kernel-headers, xen-libs-devel, zlib-devel, libcmocka-devel, lcov, git
-BuildRequires: openssl-devel >= 3.0.9
-BuildRequires: devtoolset-11-gcc
-BuildRequires: devtoolset-11-binutils
-BuildRequires: devtoolset-11-liblsan-devel
+BuildRequires: xen-libs-devel, zlib-devel, libcmocka-devel, git, lcov
+BuildRequires: openssl-devel >= 3.0.0
+BuildRequires: gcc
+BuildRequires: binutils
+BuildRequires: liblsan-static
 BuildRequires: glib2-devel, gnutls-devel, libzstd-devel
 %{?_cov_buildrequires}
 Requires(post): systemd
@@ -136,6 +136,26 @@ Patch1085: 0085-tapdisk-Disable-events-check-of-a-dead-ring.patch
 Patch1086: 0086-tapback-Retry-the-ring-connection-when-tapdisk-refus.patch
 Patch1087: 0087-tapdisk-Refuse-to-connect-a-ring-while-a-dead-ring-o.patch
 Patch1088: 0088-tapdisk-keep-CBT-log-secondary-at-right-position.patch
+Patch1089: 0089-CP-35551-stop-tapback-failing-to-start-without-blkta.patch
+Patch1090: 0090-CP-35551-stop-tap-ctl-list-looking-for-sysfs-minors.patch
+Patch1091: 0091-CP-35551-remove-blktap-device-handling.patch
+Patch1092: 0092-CP-35551-create-files-to-replace-block-device-minor-.patch
+Patch1093: 0093-CA-420659-don-t-fail-on-unknown-options-in-NBD.patch
+Patch1094: 0094-CA-429314-nbd-split-the-request-type-field-into-flag.patch
+Patch1095: 0095-CA-429314-nbdserver-fix-NBD_CMD_BLOCK_STATUS-replies.patch
+Patch1096: 0096-CA-409648-fix-some-resource-leaks.patch
+Patch1097: 0097-CA-414626-initialize-cpumon-even-if-lowmem-initializ.patch
+Patch1098: 0098-CA-395093-ensure-physical-device-path-is-read-if-xen.patch
+Patch1099: 0099-CA-428978-tap-ctl-list-don-t-query-each-tapdisk-for-.patch
+Patch1100: 0100-CA-428978-tap-ctl-add-a-fast-path-to-list-a-single-m.patch
+Patch1101: 0101-CA-428978-tapback-use-tap_ctl_list_minor-to-find-the.patch
+Patch1102: 0102-CA-431565-libaio-backend-io_setup-returns-errno-it-d.patch
+Patch1103: 0103-CA-431565-libaio-backend-release-the-aio-context-whe.patch
+Patch1104: 0104-CA-431566-tapdisk-don-t-free-AIO-queues-that-were-ne.patch
+Patch1105: 0105-qcow2-support-NBD-block-status.patch
+
+# cmocka doesn't play nice with LTO
+%global _lto_cflags %{nil}
 
 %description
 Blktap creates kernel block devices which realize I/O requests to
@@ -164,19 +184,16 @@ Blktap and VHD development files.
 %{?_cov_prepare}
 
 %build
-source /opt/rh/devtoolset-11/enable
-
 %{?_cov_make_model:%{_cov_make_model misc/coverity/model.c}}
 echo -n %{version} > VERSION
 sh autogen.sh
 # The following can be used for leak tracing
 #%%configure LDFLAGS="$LDFLAGS -lrt -static-liblsan" CFLAGS="$CFLAGS  -Wno-stringop-truncation -fsanitize=leak -ggdb -fno-omit-frame-pointer"
 #%%configure CFLAGS="$CFLAGS -Wno-stringop-truncation -Wno-error=analyzer-malloc-leak -Wno-error=analyzer-use-after-free -Wno-error=analyzer-double-free -Wno-error=analyzer-null-dereference -fanalyzer"
-%configure
+%configure CFLAGS="$CFLAGS -Wno-stringop-truncation"
 %{?_cov_wrap} make %{?coverage:GCOV=true}
 
 %check
-source /opt/rh/devtoolset-11/enable
 make clean
 make check GCOV=true || (find mockatests -name \*.log -print -exec cat {} \; && false)
 #./collect-test-results.sh %{buildroot}/testresults
@@ -247,8 +264,7 @@ fi
 
 # The posttrans invocation of ldconfig is needed because older
 # versions of blktap did not have ldconfig in their postun script.
-%posttrans
-/sbin/ldconfig
+%posttrans -p /sbin/ldconfig
 
 %package -n vhd-util-standalone
 Group:   System/Hypervisor
@@ -265,6 +281,31 @@ without requiring other libraries
 %{_libdir}/libblockcrypto.so.*
 
 %changelog
+* Fri Nov 27 2026 Damien Thenot <damien.thenot@vates.tech> - 3.55.5-12.4
+- Adapt spec to build on XCP-ng 9.0
+- Add patches to drop blktap2 dependency:
+  - 0089-CP-35551-stop-tapback-failing-to-start-without-blkta.patch
+  - 0090-CP-35551-stop-tap-ctl-list-looking-for-sysfs-minors.patch
+  - 0091-CP-35551-remove-blktap-device-handling.patch
+  - 0092-CP-35551-create-files-to-replace-block-device-minor-.patch
+- Add a patch to fix handshake issue with qemu-dm NBD client:
+  - Add 0093-CA-420659-don-t-fail-on-unknown-options-in-NBD.patch
+- Add patches to fix NBD block status replies:
+  - 0094-CA-429314-nbd-split-the-request-type-field-into-flag.patch
+  - 0095-CA-429314-nbdserver-fix-NBD_CMD_BLOCK_STATUS-replies.patch
+- Add various fixes coming from v.4.0.14:
+  - 0096-CA-409648-fix-some-resource-leaks.patch
+  - 0097-CA-414626-initialize-cpumon-even-if-lowmem-initializ.patch
+  - 0098-CA-395093-ensure-physical-device-path-is-read-if-xen.patch
+  - 0099-CA-428978-tap-ctl-list-don-t-query-each-tapdisk-for-.patch
+  - 0100-CA-428978-tap-ctl-add-a-fast-path-to-list-a-single-m.patch
+  - 0101-CA-428978-tapback-use-tap_ctl_list_minor-to-find-the.patch
+  - 0102-CA-431565-libaio-backend-io_setup-returns-errno-it-d.patch
+  - 0103-CA-431565-libaio-backend-release-the-aio-context-whe.patch
+  - 0104-CA-431566-tapdisk-don-t-free-AIO-queues-that-were-ne.patch
+- Add a patch to support NBD block status in the qcow2 driver:
+  - 0105-qcow2-support-NBD-block-status.patch
+
 * Thu Nov 13 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.4
 - Fix NBD server memory allocation check
 - Fix dead ring management (requests ordering, events, reconnect)

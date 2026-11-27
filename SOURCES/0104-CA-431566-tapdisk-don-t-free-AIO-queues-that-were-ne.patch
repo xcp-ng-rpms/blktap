@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 15 Oct 2026 10:33:40 +0200
+Subject: [PATCH] CA-431566: tapdisk: don't free AIO queues that were never set
+ up
+
+tapdisk_server_close_aio() can be reached with no backend or with a
+queue whose setup failed or which was already freed: check for them
+before calling free_queue().
+
+Imported from the XenServer 9 source package blktap-4.0.14-1.xs9.src.rpm (XS-v4.0.14).
+---
+ drivers/libaio-backend.c | 9 ++++++++-
+ drivers/tapdisk-server.c | 6 ++++--
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/libaio-backend.c b/drivers/libaio-backend.c
+index db22e0fe..0b72f414 100644
+--- a/drivers/libaio-backend.c
++++ b/drivers/libaio-backend.c
+@@ -572,7 +572,14 @@ fail:
+ static void
+ libaio_backend_free_queue(tqueue *q)
+ {
+-	libaio_queue *queue = (libaio_queue*)*q;
++	libaio_queue *queue;
++
++	/* A queue whose setup failed, or which has already been freed, is
++	 * NULL. Both are reachable from tapdisk_server_close_aio(). */
++	if (!q || !*q)
++		return;
++
++	queue = (libaio_queue*)*q;
+ 	libaio_backend_queue_free_io(queue);
+ 
+ 	free(queue->iocbs);
+diff --git a/drivers/tapdisk-server.c b/drivers/tapdisk-server.c
+index ab855dd2..81fddc94 100644
+--- a/drivers/tapdisk-server.c
++++ b/drivers/tapdisk-server.c
+@@ -336,8 +336,10 @@ tapdisk_server_init_aio(void)
+ static void
+ tapdisk_server_close_aio(void)
+ {
+-	server.rw_backend->free_queue(&server.rw_queue);
+-	server.ro_backend->free_queue(&server.ro_queue);
++	if (server.rw_backend)
++		server.rw_backend->free_queue(&server.rw_queue);
++	if (server.ro_backend)
++		server.ro_backend->free_queue(&server.ro_queue);
+ }
+ 
+ int
