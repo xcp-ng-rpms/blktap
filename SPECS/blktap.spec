@@ -4,10 +4,12 @@
 %global xsrel %{xsver}%{?xscount}%{?xshash}
 %global package_srccommit v3.55.5
 
+%define preview_subrel 0.storagepreview.1
+
 Summary: blktap user space utilities
 Name: blktap
 Version: 3.55.5
-Release: %{?xsrel}.3.0.storagepreview.1%{?dist}
+Release: %{?xsrel}.3.%{?preview_subrel}%{?dist}
 License: BSD AND GPL-2.0-or-later
 Group: System/Hypervisor
 URL: https://github.com/xapi-project/blktap
