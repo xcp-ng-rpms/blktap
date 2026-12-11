@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Damien Thenot <damien.thenot@vates.tech>
+Date: Thu, 10 Dec 2026 17:56:24 +0100
+Subject: [PATCH] block-nbd: move a sent write to the sent requests
+
+The WRITE case of `tdnbd_writer_cb()` breaks out of the switch
+once the body is sent and no longer reaches the default case, which
+moved the request to `sent_reqs`. A write then stays on `pending_reqs`.
+When its reply arrives, `tdnbd_reader_cb()` only searches `sent_reqs`, doesn't
+find the request and disables the client with EIO:
+
+  nbd: Couldn't find request corresponding to reply (reply handle='td00000')
+  vbd: Got non-zero res 5 for NBD secondary - disabling mirroring
+
+Every NBD client write fails, so a storage migration mirror fails at the
+first guest write and `VM.migrate_send` ends with `MIRROR_FAILED`.
+
+We move the write to `sent_reqs` once its body is fully sent.
+
+Signed-off-by: Damien Thenot <damien.thenot@vates.tech>
+---
+ drivers/block-nbd.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/block-nbd.c b/drivers/block-nbd.c
+index a0361a80..b2384113 100644
+--- a/drivers/block-nbd.c
++++ b/drivers/block-nbd.c
+@@ -339,6 +339,7 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
+ 		case TAPDISK_NBD_CMD_WRITE:
+ 			if (tdnbd_write_some(prv->socket, &pos->body) > 0)
+ 				return;
++			list_move(&pos->queue, &prv->sent_reqs);
+ 			break;
+ 		case TAPDISK_NBD_CMD_DISC:
+ 			INFO("sent close request");
