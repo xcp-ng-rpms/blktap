@@ -7,7 +7,7 @@
 Summary: blktap user space utilities
 Name: blktap
 Version: 3.55.5
-Release: %{?xsrel}.5%{?dist}
+Release: %{?xsrel}.6%{?dist}
 License: BSD AND GPL-2.0-or-later
 Group: System/Hypervisor
 URL: https://github.com/xapi-project/blktap
@@ -182,6 +182,7 @@ Patch1131: 0131-tapdisk-deliver-completed-requests-without-holding-v.patch
 Patch1132: 0132-tapdisk-deliver-completed-requests-before-closing-a-.patch
 Patch1133: 0133-qcow2-complete-requests-still-queued-when-the-I-O-th.patch
 Patch1134: 0134-tapdisk-make-guest-barriers-durable-by-flushing-the-.patch
+Patch1135: 0135-block-nbd-move-a-sent-write-to-the-sent-requests.patch
 
 %description
 Blktap creates kernel block devices which realize I/O requests to
@@ -311,6 +312,9 @@ without requiring other libraries
 %{_libdir}/libblockcrypto.so.*
 
 %changelog
+* Fri Dec 11 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.6
+- nbdserver: fix move a sent write to the sent requests
+
 * Wed Dec 09 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.5
 - perf VHD: preallocate new blocks with FALLOC_FL_ZERO_RANGE
 - perf vhd-util check: find overlapping blocks in O(n log n)
@@ -323,7 +327,7 @@ without requiring other libraries
 - qcow2: complete requests still queued when the I/O thread exits
 - qcow2: make guest barriers durable by flushing qcow2 image
 
-* Thu Nov 13 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.4
+* Fri Nov 13 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.4
 - Fix NBD server memory allocation check
 - Fix dead ring management (requests ordering, events, reconnect)
 - Performance: Pool allocate NBD server's memory requests
