@@ -7,7 +7,7 @@
 Summary: blktap user space utilities
 Name: blktap
 Version: 3.55.5
-Release: %{?xsrel}.6%{?dist}
+Release: %{?xsrel}.7%{?dist}
 License: BSD AND GPL-2.0-or-later
 Group: System/Hypervisor
 URL: https://github.com/xapi-project/blktap
@@ -183,6 +183,8 @@ Patch1132: 0132-tapdisk-deliver-completed-requests-before-closing-a-.patch
 Patch1133: 0133-qcow2-complete-requests-still-queued-when-the-I-O-th.patch
 Patch1134: 0134-tapdisk-make-guest-barriers-durable-by-flushing-the-.patch
 Patch1135: 0135-block-nbd-move-a-sent-write-to-the-sent-requests.patch
+Patch1136: 0136-nbdserver-keep-the-connection-after-DISC.patch
+Patch1137: 0137-Revert-tapdisk-block-vhd-preallocate-new-blocks-with.patch
 
 %description
 Blktap creates kernel block devices which realize I/O requests to
@@ -312,6 +314,10 @@ without requiring other libraries
 %{_libdir}/libblockcrypto.so.*
 
 %changelog
+* Mon Dec 14 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.7
+- Revert VHD preallocate new blocks with FALLOC_FL_ZERO_RANGE
+- nbdserver: keep the connection after DISC command
+
 * Fri Dec 11 2026 Anthoine Bourgeois <anthoine.bourgeois@vates.tech> - 3.55.5-12.6
 - nbdserver: fix move a sent write to the sent requests
 
