@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anthoine Bourgeois <anthoine.bourgeois@vates.tech>
+Date: Thu, 3 Dec 2026 10:15:41 +0100
+Subject: [PATCH] vhd-util: coalesce: read the child with several threads
+
+Each child block takes two synchronous reads, its bitmap and then its
+data, done by a single reader thread. On a child written by random
+guest writes, whose blocks hold a few scattered sectors, the merge is
+bound by these reads following one another: a leaf of 27000 such blocks
+on a local NVMe took 13 s to merge, about 2000 blocks/s, while fio in
+the guest (32 KiB random writes, iodepth 1) allocated about 2750 new
+blocks/s. The leaf could never shrink enough for the final leaf-coalesce
+and sm gave up after 20 iterations.
+
+Read the child with 4 threads instead (COALESCE_READERS), each with one
+block in flight. They take the blocks in file order, so the child is
+still read about sequentially. Block n still goes in slot
+n % COALESCE_SLOTS: a slot now records the block it waits for, set when
+the previous block in it is merged, and the block it holds once read,
+which the writer of that block waits for. This replaces the busy flags
+and the count of blocks read, which assumed blocks were read in order.
+A read error is still left in the slot for the writer, which stops
+everything.
+
+COALESCE_SLOTS grows from 8 to 12 (writers + 2 * readers), so that the
+readers still read ahead of the writers.
+
+Tested with a grandparent, parent and child with clustered and scattered
+writes, and with a raw parent (4 readers and 4 writers): the parent
+reads back the contents of the chain before the coalesce and passes
+vhd-util check, also under ThreadSanitizer. With an I/O error injected
+on the 3rd, 20th or 60th read, coalesce fails with -EIO without hanging
+and the parent stays valid.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vhd/lib/vhd-util-coalesce.c | 115 +++++++++++++++++++++++-------------
+ 1 file changed, 74 insertions(+), 41 deletions(-)
+
+diff --git a/vhd/lib/vhd-util-coalesce.c b/vhd/lib/vhd-util-coalesce.c
+index dcf4b649..98397668 100644
+--- a/vhd/lib/vhd-util-coalesce.c
++++ b/vhd/lib/vhd-util-coalesce.c
+@@ -70,13 +70,19 @@
+ /* Parent writers, each with one block in flight */
+ #define COALESCE_WRITERS 4
+ 
+-/* Child blocks being written, or read ahead while the parent is written */
+-#define COALESCE_SLOTS (2 * COALESCE_WRITERS)
++/* Child readers, each with one block in flight */
++#define COALESCE_READERS 4
++
++/*
++ * Child blocks being written, being read, or read ahead while the
++ * parent is written
++ */
++#define COALESCE_SLOTS (COALESCE_WRITERS + 2 * COALESCE_READERS)
+ 
+ /* New parent blocks whose BAT entries are written together */
+ #define COALESCE_BAT_BATCH 64
+ 
+-/* A child block, as read by the reader thread */
++/* A child block, as read by a reader thread */
+ struct coalesce_slot {
+ 	uint64_t       block;
+ 	int64_t        count;       /* sectors set, or negative errno */
+@@ -114,9 +120,15 @@ struct coalesce_slot {
+  * are written instead every COALESCE_BAT_BATCH new blocks, as a single
+  * span after a single fdatasync().
+  *
+- * A reader thread reads the child blocks ahead into a ring of slots,
+- * so that reading the child and writing the parent overlap. It only
+- * uses the child, the writer threads only the parent.
++ * Reader threads read the child blocks ahead into a ring of slots, so
++ * that reading the child and writing the parent overlap. They only use
++ * the child, the writer threads only the parent. Each child block takes
++ * two synchronous reads, its bitmap and then its data: with a single
++ * reader, a child whose blocks hold a few scattered sectors (random
++ * guest writes) is merged no faster than these reads follow one
++ * another. Several readers keep several of them in flight. They take
++ * the blocks in file order, so the child is still read about
++ * sequentially.
+  *
+  * The writers take the slots in order and merge them into the parent
+  * concurrently, each with its own synchronous I/Os in flight, so that
+@@ -147,13 +159,20 @@ struct coalesce_ctx {
+ 	uint32_t       nblocks;
+ 
+ 	struct coalesce_slot slots[COALESCE_SLOTS];
+-	int            busy[COALESCE_SLOTS]; /* filled, not merged yet */
+-	pthread_t      reader;
++	/*
++	 * Block n goes in slot n % COALESCE_SLOTS, once the block before it
++	 * in the slot is merged: the slot then waits for block free_for,
++	 * and holds block filled - 1 once read.
++	 */
++	uint32_t       free_for[COALESCE_SLOTS];
++	uint32_t       filled[COALESCE_SLOTS];
++	pthread_t      readers[COALESCE_READERS];
++	int            nreaders;
+ 	pthread_t      writers[COALESCE_WRITERS];
+ 	int            nwriters;
+ 	pthread_mutex_t lock;
+ 	pthread_cond_t cond;
+-	uint32_t       produced;    /* slots filled by the reader */
++	uint32_t       rnext;       /* next block to take by a reader */
+ 	uint32_t       next;        /* next slot to take by a writer */
+ 	uint32_t       merged;      /* slots merged by the writers */
+ 	int64_t        coalesced;   /* sectors merged */
+@@ -297,7 +316,7 @@ cmp_u64(const void *a, const void *b)
+ 
+ /*
+  * List the allocated child blocks in the order of their offset in the
+- * child file, so that the reader goes through it sequentially. New
++ *  child file, so that the readers go through it sequentially. New
+  * parent blocks get allocated in that order too.
+  */
+ static int
+@@ -946,54 +965,59 @@ coalesce_merge_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
+ }
+ 
+ /*
+- * Reader thread: read the child blocks into the ring of slots, ahead of
+- * the writers. Stops after a read error, which a writer gets in the
+- * failed slot, or when a writer gives up.
++ * Reader thread: take the next child block, wait for its slot to be
++ * free and read the block into it, ahead of the writers. A read error
++ * is left in the slot for the writer, which stops everything. Stops
++ * after the last block, or when a writer gives up.
+  */
+ static void *
+ coalesce_reader(void *arg)
+ {
+-	int stop;
+-	uint32_t n;
++	uint32_t n, i;
+ 	struct coalesce_slot *s;
+ 	struct coalesce_ctx *c = arg;
+ 
+-	for (n = 0; n < c->nblocks; n++) {
+-		pthread_mutex_lock(&c->lock);
+-		while (c->busy[n % COALESCE_SLOTS] && !c->stop)
++	pthread_mutex_lock(&c->lock);
++	for (;;) {
++		n = c->rnext;
++		if (n >= c->nblocks || c->stop)
++			break;
++		c->rnext++;
++
++		i = n % COALESCE_SLOTS;
++		while (c->free_for[i] != n && !c->stop)
+ 			pthread_cond_wait(&c->cond, &c->lock);
+-		stop = c->stop;
+-		pthread_mutex_unlock(&c->lock);
+-		if (stop)
++		if (c->stop)
+ 			break;
++		pthread_mutex_unlock(&c->lock);
+ 
+-		s        = &c->slots[n % COALESCE_SLOTS];
++		s        = &c->slots[i];
+ 		s->block = c->blocks[n];
+ 		s->count = coalesce_read_child(c, s);
+ 
+ 		pthread_mutex_lock(&c->lock);
+-		c->busy[n % COALESCE_SLOTS] = 1;
+-		c->produced = n + 1;
++		c->filled[i] = n + 1;
+ 		pthread_cond_broadcast(&c->cond);
+-		pthread_mutex_unlock(&c->lock);
+-
+-		if (s->count < 0)
+-			break;
+ 	}
++	pthread_mutex_unlock(&c->lock);
+ 
+ 	return NULL;
+ }
+ 
+-/* Make the reader stop, and wait for it */
++/* Make the readers stop, and wait for them */
+ static void
+-coalesce_stop_reader(struct coalesce_ctx *c)
++coalesce_stop_readers(struct coalesce_ctx *c)
+ {
++	int i;
++
+ 	pthread_mutex_lock(&c->lock);
+ 	c->stop = 1;
+ 	pthread_cond_broadcast(&c->cond);
+ 	pthread_mutex_unlock(&c->lock);
+ 
+-	pthread_join(c->reader, NULL);
++	for (i = 0; i < c->nreaders; i++)
++		pthread_join(c->readers[i], NULL);
++	c->nreaders = 0;
+ }
+ 
+ /**
+@@ -1034,14 +1058,14 @@ vhd_util_coalesce_block(struct coalesce_ctx *c, struct coalesce_slot *s)
+ }
+ 
+ /*
+- * Writer thread: take the next child block, wait for the reader to fill
++ * Writer thread: take the next child block, wait for a reader to fill
+  * its slot, merge it into the parent and give the slot back. Stops after
+  * the last block, or when any writer fails.
+  */
+ static void *
+ coalesce_writer(void *arg)
+ {
+-	uint32_t n;
++	uint32_t n, i;
+ 	int64_t ret;
+ 	struct coalesce_ctx *c = arg;
+ 
+@@ -1052,13 +1076,14 @@ coalesce_writer(void *arg)
+ 			break;
+ 		c->next++;
+ 
+-		while (c->produced <= n && !c->stop)
++		i = n % COALESCE_SLOTS;
++		while (c->filled[i] != n + 1 && !c->stop)
+ 			pthread_cond_wait(&c->cond, &c->lock);
+-		if (c->produced <= n)
++		if (c->filled[i] != n + 1)
+ 			break;
+ 		pthread_mutex_unlock(&c->lock);
+ 
+-		ret = vhd_util_coalesce_block(c, &c->slots[n % COALESCE_SLOTS]);
++		ret = vhd_util_coalesce_block(c, &c->slots[i]);
+ 
+ 		pthread_mutex_lock(&c->lock);
+ 		if (ret < 0) {
+@@ -1067,7 +1092,7 @@ coalesce_writer(void *arg)
+ 			c->stop = 1;
+ 		} else
+ 			c->coalesced += ret;
+-		c->busy[n % COALESCE_SLOTS] = 0;
++		c->free_for[i] = n + COALESCE_SLOTS;
+ 		c->merged++;
+ 		pthread_cond_broadcast(&c->cond);
+ 	}
+@@ -1113,9 +1138,17 @@ vhd_util_coalesce_onto(vhd_context_t *from,
+ 	pthread_mutex_init(&c.flush_lock, NULL);
+ 	pthread_cond_init(&c.cond, NULL);
+ 
+-	err = -pthread_create(&c.reader, NULL, coalesce_reader, &c);
+-	if (err)
+-		goto out_free;
++	for (i = 0; i < COALESCE_SLOTS; i++)
++		c.free_for[i] = i;
++
++	for (i = 0; i < COALESCE_READERS; i++) {
++		err = -pthread_create(&c.readers[i], NULL, coalesce_reader, &c);
++		if (err) {
++			coalesce_stop_readers(&c);
++			goto out_free;
++		}
++		c.nreaders++;
++	}
+ 
+ 	for (i = 0; i < c.nwriters; i++) {
+ 		err = -pthread_create(&c.writers[i], NULL, coalesce_writer, &c);
+@@ -1154,7 +1187,7 @@ vhd_util_coalesce_onto(vhd_context_t *from,
+ 	if (!err && progress)
+ 		printf("\r100.00%%\n");
+ 
+-	coalesce_stop_reader(&c);
++	coalesce_stop_readers(&c);
+ 	if (c.fast) {
+ 		int64_t ret = coalesce_ctx_flush(&c);
+ 		if (!err)
